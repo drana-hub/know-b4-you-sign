@@ -1,0 +1,9 @@
+{
+  // Point VS Code at the virtual environment uv created inside service/, so it
+  // can resolve imports and jump into both our code and library code.
+  "python.defaultInterpreterPath": "${workspaceFolder}/service/.venv/bin/python",
+
+  // Our Python project lives in the service/ subfolder (not the repo root), so
+  // tell the analyzer to also look there when resolving imports.
+  "python.analysis.extraPaths": ["${workspaceFolder}/service"]
+}

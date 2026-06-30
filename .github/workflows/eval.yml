@@ -1,0 +1,54 @@
+# GitHub Actions workflow: the eval REGRESSION GATE.
+#
+# WHAT THIS DOES (the interview summary): on every pull request to main (and on a
+# manual click), GitHub spins up a fresh machine, installs the service, runs the
+# eval harness, and uses its exit code (0 = pass, 1 = fail) to PASS or FAIL the
+# check. A failing check blocks the PR — so a change that drops analysis quality
+# below our thresholds cannot be merged. That turns "is it still good?" into an
+# automatic guardrail instead of a manual hope.
+
+name: eval-regression-gate
+
+# WHEN it runs. We gate pull requests into main (not every push to every branch),
+# which catches regressions before they merge while keeping the cost down — each
+# run makes real API calls. workflow_dispatch adds a "Run" button in the Actions
+# tab so you can trigger it by hand any time.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    # Everything runs inside the Python service folder.
+    defaults:
+      run:
+        working-directory: service
+
+    steps:
+      # 1. Get the repository onto the runner.
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      # 2. Install uv (our Python package manager). It also fetches Python.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      # 3. Install the service's dependencies into a fresh virtual environment.
+      - name: Install dependencies
+        run: uv sync
+
+      # 4. Run the eval. The SECRETS below come from GitHub (Settings → Secrets) —
+      #    they are NEVER in the repo. pydantic-settings + boto3 read them straight
+      #    from these environment variables, exactly like your local .env does.
+      #    If `run_eval` exits 1 (a metric below threshold), this step fails, and
+      #    so does the whole check → the PR is blocked.
+      - name: Run the eval regression gate
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        run: uv run python -m evals.run_eval
