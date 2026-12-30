@@ -55,22 +55,24 @@ TEST_SET = [
 ]
 
 
-async def evaluate(session, strategy: str, model: str) -> tuple[float, float]:
+async def evaluate(strategy: str, model: str) -> tuple[float, float]:
     """Return (recall@K, MRR) for one combination over the whole test set."""
     hits = 0  # how many queries found the right entry in the top K
     reciprocal_rank_total = 0.0  # sum of 1/position for the correct entries
 
-    for case in TEST_SET:
-        results = await retrieval.retrieve(
-            session, query_text=case["query"], strategy=strategy, model=model, k=K
-        )
-        # The keys we got back, best match first.
-        keys = [r.key for r in results]
+    # Own session, because the combinations run at the same time.
+    async with SessionLocal() as session:
+        for case in TEST_SET:
+            results = await retrieval.retrieve(
+                session, query_text=case["query"], strategy=strategy, model=model, k=K
+            )
+            # The keys we got back, best match first.
+            keys = [r.key for r in results]
 
-        if case["expected"] in keys:
-            hits = hits + 1
-            position = keys.index(case["expected"]) + 1  # +1 so the top result is "1", not "0"
-            reciprocal_rank_total = reciprocal_rank_total + (1.0 / position)
+            if case["expected"] in keys:
+                hits = hits + 1
+                position = keys.index(case["expected"]) + 1  # +1 so the top result is "1", not "0"
+                reciprocal_rank_total = reciprocal_rank_total + (1.0 / position)
 
     n = len(TEST_SET)
     recall = hits / n
@@ -79,32 +81,20 @@ async def evaluate(session, strategy: str, model: str) -> tuple[float, float]:
 
 
 async def main() -> None:
-    async with SessionLocal() as session:
-        print(f"Comparing retrieval over {len(TEST_SET)} test clauses (top-{K}).\n")
-        print(f"{'strategy':14s}{'model':9s}{'recall@' + str(K):11s}{'MRR':6s}")
-        print("-" * 40)
+    combos = [(s, m) for s in CHUNKING_STRATEGIES for m in EMBEDDING_MODELS]
+    scores = await asyncio.gather(*[evaluate(s, m) for s, m in combos])
 
-        best_score = None
-        best_combo = None
+    print(f"Retrieval over {len(TEST_SET)} test clauses (top-{K}).\n")
+    print(f"{'strategy':14s}{'model':9s}{'recall@' + str(K):11s}{'MRR':6s}")
+    print("-" * 40)
+    for (strategy, model), (recall, mrr) in zip(combos, scores, strict=True):
+        print(f"{strategy:14s}{model:9s}{recall:<11.2f}{mrr:<6.2f}")
+    print("-" * 40)
 
-        for strategy in CHUNKING_STRATEGIES:
-            for model in EMBEDDING_MODELS:
-                recall, mrr = await evaluate(session, strategy, model)
-                print(f"{strategy:14s}{model:9s}{recall:<11.2f}{mrr:<6.2f}")
-
-                # Rank combos by recall first, then MRR as the tie-breaker. Python
-                # compares tuples item by item, so (recall, mrr) does exactly that.
-                score = (recall, mrr)
-                if best_score is None or score > best_score:
-                    best_score = score
-                    best_combo = (strategy, model)
-
-        print("-" * 40)
-        if best_combo is not None:
-            strategy, model = best_combo
-            print(f"\nBest combination: strategy='{strategy}', model='{model}'.")
-            print("Set retrieval_strategy / retrieval_model in app/config.py (or .env)")
-            print("to use this combination for the live analysis.")
+    # Rank by recall first, then MRR as the tie-breaker: Python compares tuples
+    # item by item. On a full tie, the first combination in the list wins.
+    best = max(range(len(combos)), key=lambda i: scores[i])
+    print(f"\nBest: retrieval_strategy='{combos[best][0]}', retrieval_model='{combos[best][1]}'")
 
 
 if __name__ == "__main__":

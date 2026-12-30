@@ -19,8 +19,8 @@ dependencies = [
     "psycopg[binary]>=3.2",
     "alembic>=1.14",
     # Phase 2 (RAG):
-    # boto3 = the AWS SDK for Python; we use it to call Amazon Bedrock for embeddings.
-    "boto3>=1.35",
+    # httpx = the HTTP client we use to call Cloudflare Workers AI for embeddings.
+    "httpx>=0.28",
     # pgvector = the Python helper that gives SQLAlchemy a `Vector` column type and
     # similarity operators, matching the pgvector EXTENSION we enable in Postgres.
     "pgvector>=0.3.6",
@@ -31,7 +31,6 @@ dependencies = [
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
-    "httpx>=0.28",
 ]
 
 [tool.pytest.ini_options]

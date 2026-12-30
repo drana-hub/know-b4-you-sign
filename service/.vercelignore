@@ -1,0 +1,7 @@
+# Never upload secrets or local files. Vercel gets its keys from project settings.
+.env
+.env.*
+.venv
+__pycache__
+.pytest_cache
+tests

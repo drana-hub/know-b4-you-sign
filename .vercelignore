@@ -1,0 +1,6 @@
+# This project is only the Next.js site. The Python service deploys from service/.
+service
+docs
+.env*
+node_modules
+.next

@@ -16,6 +16,8 @@ import { SERVICE_URL, extractServiceError } from "@/lib/service";
  */
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+// A long contract can take Claude a while, and one retry is allowed.
+export const maxDuration = 120;
 
 export async function POST(request: Request) {
   let body: unknown;
@@ -28,7 +30,13 @@ export async function POST(request: Request) {
   try {
     const res = await fetch(`${SERVICE_URL}/analyze`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        // The public service answers only our server, and counts per visitor.
+        // Vercel sets x-real-ip itself, so a visitor cannot fake it.
+        "x-service-token": process.env.SERVICE_TOKEN ?? "",
+        "x-visitor-ip": request.headers.get("x-real-ip") ?? "unknown",
+      },
       body: JSON.stringify(body),
     });
 

@@ -6,7 +6,7 @@ import { AnalyzeForm } from "@/components/analyze-form";
 import { ResultsView } from "@/components/results-view";
 import { EmptyState, LoadingState, ErrorState } from "@/components/states";
 import { History } from "@/components/history";
-import { DOCUMENT_TYPES } from "@/lib/doc-types";
+import { DOCUMENT_TYPES, IS_PUBLIC_DEMO } from "@/lib/doc-types";
 import type { EnrichedAnalysisResult } from "@/lib/schema";
 
 type Status = "idle" | "loading" | "success" | "error";
@@ -120,13 +120,17 @@ export default function Home() {
       </section>
 
       {/* Persisted history — the visible payoff of the Phase 1 database. */}
-      <section className="mt-6">
-        <History refreshSignal={historyKey} onSelect={loadPast} />
-      </section>
+      {!IS_PUBLIC_DEMO && (
+        <section className="mt-6">
+          <History refreshSignal={historyKey} onSelect={loadPast} />
+        </section>
+      )}
 
-      <footer className="mt-12 border-t border-stone-200 pt-6 text-center text-xs text-stone-400">
-        know-b4-you-sign · Phase 0 · This tool explains documents; it does not give legal
-        advice or tell you whether to sign.
+      <footer className="mt-12 border-t border-stone-200 pt-6 text-center text-xs text-stone-500">
+        This tool explains documents. It does not give legal advice or tell you whether to sign.{" "}
+        <a className="underline" href="https://www.mindful-engineer.in/projects/know-b4-you-sign">
+          See how it works
+        </a>
       </footer>
     </main>
   );

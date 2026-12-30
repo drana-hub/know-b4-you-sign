@@ -35,7 +35,7 @@ combination (set in config).
 
 ## Alternatives considered
 - **Just pick a combination by intuition.** Cheaper, but throws away the entire
-  learning goal of the phase and gives no defensible answer in an interview.
+  learning goal of the phase and leaves the choice without evidence.
 - **Heavier metrics (nDCG, precision/recall curves).** More rigorous but more to
   explain; recall@k + MRR are the right level for a curated KB and a first eval.
 - **More than two options each.** Diminishing returns for the learning goal; two

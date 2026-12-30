@@ -1,6 +1,6 @@
 # 0011 — pgvector for the vector store, AWS Bedrock for embeddings
 
-Status: Accepted · Phase 2
+Status: pgvector accepted; Bedrock replaced by [0018](0018-cloudflare-workers-ai-embeddings.md) · Phase 2
 
 ## Context
 RAG needs two new capabilities: turning text into vectors (embeddings), and

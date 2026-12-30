@@ -35,7 +35,7 @@ even though the app is async — the standard, lower-friction setup. A single
   Alembic-generated DDL), so the learning isn't lost — and dropping to raw SQL
   for a hot query later is an easy, well-understood escape hatch.
 - **SQLAlchemy Core (expression language) without the ORM.** A reasonable middle
-  path, but the ORM is the more common interview/job expectation and models the
+  path, but the ORM is the more common choice and models the
   data more naturally for this schema.
 
 ## Tradeoffs

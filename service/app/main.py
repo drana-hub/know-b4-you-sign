@@ -18,16 +18,17 @@ explorer at http://localhost:8000/docs.
 """
 
 import logging
+import secrets
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .analyzer import AnalyzeError, analyze_document
 from .config import settings
 from .db import get_session
-from . import repository, retrieval
+from . import limits, repository, retrieval
 from .schemas import AnalysisSummary, AnalyzeRequest, EnrichedAnalysisResult
 
 # Send INFO-level (and worse) log messages to the console.
@@ -49,6 +50,20 @@ app.add_middleware(
 )
 
 
+async def require_service_token(x_service_token: str = Header(default="")) -> None:
+    """On the public site, only our own Next.js server may ask for an analysis."""
+    if settings.public_demo and not secrets.compare_digest(
+        x_service_token.encode(), settings.service_token.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Not allowed.")
+
+
+async def private_only() -> None:
+    """History holds real contracts, so the public site must never show it."""
+    if settings.public_demo:
+        raise HTTPException(status_code=404, detail="Not found.")
+
+
 # A tiny "is the server alive?" endpoint. Visiting GET /health returns this dict,
 # which FastAPI converts to JSON: {"status": "ok"}.
 @app.get("/health")
@@ -58,14 +73,37 @@ async def health() -> dict[str, str]:
 
 # The main endpoint. `response_model=EnrichedAnalysisResult` makes FastAPI shape
 # the response to that schema (and serialize it as camelCase for the frontend).
-@app.post("/analyze", response_model=EnrichedAnalysisResult)
+@app.post(
+    "/analyze",
+    response_model=EnrichedAnalysisResult,
+    dependencies=[Depends(require_service_token)],
+)
 async def analyze(
     body: AnalyzeRequest,  # FastAPI validates the JSON body into this for us
     session: AsyncSession = Depends(get_session),  # a DB session, injected
+    x_visitor_ip: str = Header(default="unknown"),  # set by our Next.js server
 ) -> EnrichedAnalysisResult:
+    # 0. Public demo only: check size and daily limits BEFORE spending anything.
+    # If the counter itself is broken we stop, because the limit protects the bill.
+    if settings.public_demo:
+        if len(body.document_text) > settings.demo_max_chars:
+            raise HTTPException(
+                status_code=413,
+                detail=f"The demo accepts up to {settings.demo_max_chars:,} characters.",
+            )
+        try:
+            await limits.take_one(session, x_visitor_ip)
+        except limits.LimitReached as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("demo limit check failed")
+            raise HTTPException(
+                status_code=503, detail="The demo is unavailable right now. Please try later."
+            ) from exc
+
     # 1. RAG retrieval: find knowledge-base entries relevant to this document so
-    # the analysis can be grounded and cited. If this fails (e.g. AWS/Bedrock not
-    # set up yet, or the knowledge base isn't seeded), we log it and carry on with
+    # the analysis can be grounded and cited. If this fails (e.g. Cloudflare is
+    # not set up yet, or the knowledge base isn't seeded), we log it and carry on with
     # an empty list — the analysis still works, just without grounding.
     retrieved = []
     try:
@@ -90,6 +128,9 @@ async def analyze(
     # 2. Try to save it. If saving fails, we DON'T fail the user's request — the
     # analysis itself succeeded, it just won't show up in history. We log the
     # problem and carry on. (`except Exception` catches any error here.)
+    # The public demo skips this: a visitor's contract is never stored.
+    if settings.public_demo:
+        return result
     try:
         await repository.save_analysis(
             session,
@@ -106,7 +147,11 @@ async def analyze(
 
 
 # History list: GET /analyses -> the recent analyses.
-@app.get("/analyses", response_model=list[AnalysisSummary])
+@app.get(
+    "/analyses",
+    response_model=list[AnalysisSummary],
+    dependencies=[Depends(private_only)],
+)
 async def list_analyses(
     session: AsyncSession = Depends(get_session),
 ) -> list[AnalysisSummary]:
@@ -115,7 +160,11 @@ async def list_analyses(
 
 # One stored analysis: GET /analyses/<some-uuid>. FastAPI checks the URL piece is
 # a real UUID before this even runs; if not, it returns an error automatically.
-@app.get("/analyses/{analysis_id}", response_model=EnrichedAnalysisResult)
+@app.get(
+    "/analyses/{analysis_id}",
+    response_model=EnrichedAnalysisResult,
+    dependencies=[Depends(private_only)],
+)
 async def get_analysis(
     analysis_id: uuid.UUID,
     session: AsyncSession = Depends(get_session),

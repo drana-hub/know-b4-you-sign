@@ -8,3 +8,6 @@ __pycache__/
 
 # Secrets
 .env
+
+# Build output
+*.egg-info/

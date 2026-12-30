@@ -7,6 +7,9 @@
  * the user sees. The model is told to treat this as a strong hint about what
  * kind of agreement to expect.
  */
+/** Set on the public website: nothing is saved and shorter texts are accepted. */
+export const IS_PUBLIC_DEMO = process.env.NEXT_PUBLIC_DEMO === "true";
+
 export const DOCUMENT_TYPES = [
   { value: "rental_lease", label: "Rental / Lease agreement" },
   { value: "job_offer", label: "Job offer / Employment contract" },

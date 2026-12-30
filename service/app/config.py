@@ -42,15 +42,11 @@ class Settings(BaseSettings):
     max_tokens: int = 8000
     cors_origins: str = "http://localhost:3000"
 
-    # --- Phase 2: AWS Bedrock (embeddings) --------------------------------
-    # The AWS region Bedrock runs in. NOTE: your AWS *credentials* are NOT set
-    # here — boto3 reads them from the standard AWS credential chain (the
-    # `aws configure` file in ~/.aws, or AWS_* environment variables). That's the
-    # AWS-idiomatic way and keeps secret keys out of our app config.
-    aws_region: str = "us-west-2"
-    # The two embedding models we compare. Both output 1024-dimensional vectors.
-    titan_embed_model_id: str = "amazon.titan-embed-text-v2:0"
-    cohere_embed_model_id: str = "cohere.embed-english-v3"
+    # --- Phase 2: Cloudflare Workers AI (embeddings) ------------------------
+    # Empty defaults so tests and CI can import the app without them. embeddings.py
+    # raises a clear error if they are missing when we need a vector.
+    cloudflare_account_id: str = ""
+    cloudflare_api_token: str = ""
     # The vector length both models produce. Our database column is sized to this.
     embedding_dim: int = 1024
 
@@ -61,8 +57,19 @@ class Settings(BaseSettings):
     # anyone who clones the repo (and CI, which has no local .env) gets the same
     # retrieval behavior without extra config. A local .env can still override.
     retrieval_strategy: str = "per_entry"  # "per_entry" or "fixed_window"
-    retrieval_model: str = "titan"  # "titan" or "cohere"
+    retrieval_model: str = "bge-m3"  # "bge-m3" or "qwen3"
     retrieval_top_k: int = 6  # how many knowledge entries to retrieve per analysis
+
+    # --- Public demo --------------------------------------------------------
+    # PUBLIC_DEMO=true is for the website anyone can open. It saves nothing, hides
+    # the history, asks for the service token and applies the limits below.
+    public_demo: bool = False
+    # Shared secret between our Next.js server and this service, so nobody can
+    # skip the website and call the service directly.
+    service_token: str = ""
+    demo_visitor_limit: int = 3  # analyses per visitor per day
+    demo_daily_limit: int = 20  # analyses per day for everyone together
+    demo_max_chars: int = 12_000  # shorter than the 50,000 allowed locally
 
     # --- Phase 3: the model that JUDGES explanation quality in the eval -----
     # Deliberately a STRONGER model than the Haiku that writes the analysis —
@@ -129,3 +136,7 @@ def get_settings() -> Settings:
 # Build the settings once, here, so the rest of the app can just
 # `from .config import settings` and use it.
 settings = get_settings()
+
+# Refuse to start a public site that anyone could call without the token.
+if settings.public_demo and not settings.service_token:
+    raise RuntimeError("PUBLIC_DEMO needs SERVICE_TOKEN")

@@ -5,14 +5,15 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { Select } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
-import { DOCUMENT_TYPES } from "@/lib/doc-types";
+import { DOCUMENT_TYPES, IS_PUBLIC_DEMO } from "@/lib/doc-types";
+import { SAMPLES } from "@/lib/samples";
 import { cn } from "@/lib/utils";
 
 // Mirror of the server-side bounds in app/api/analyze/route.ts. Client-side they
 // only gate the button + messaging for a snappy UX; the server is the real
 // validator (never trust the client).
 const MIN_CHARS = 50;
-const MAX_CHARS = 50_000;
+const MAX_CHARS = IS_PUBLIC_DEMO ? 12_000 : 50_000;
 
 /**
  * Controlled form. State lives in the page (the orchestrator), so this stays a
@@ -47,6 +48,23 @@ export function AnalyzeForm({
           <label htmlFor="document-text" className="block text-sm font-medium text-stone-700">
             Paste the document
           </label>
+          <div className="flex flex-wrap items-center gap-2 pb-1 text-sm text-stone-600">
+            Or try a sample:
+            {SAMPLES.map((s) => (
+              <Button
+                key={s.label}
+                type="button"
+                variant="secondary"
+                disabled={isLoading}
+                onClick={() => {
+                  onTextChange(s.text);
+                  onTypeChange(s.type);
+                }}
+              >
+                {s.label}
+              </Button>
+            ))}
+          </div>
           <Textarea
             id="document-text"
             value={documentText}
@@ -58,17 +76,19 @@ export function AnalyzeForm({
           <div className="flex items-center justify-between text-xs">
             <span
               className={cn(
-                "text-stone-400",
+                "text-stone-500",
                 (tooShort || tooLong) && "text-amber-600",
               )}
             >
               {tooShort
                 ? `At least ${MIN_CHARS} characters needed`
                 : tooLong
-                  ? `Over the ${MAX_CHARS.toLocaleString()} character limit for Phase 0`
-                  : "Your text is sent securely and used only for this analysis."}
+                  ? `Over the ${MAX_CHARS.toLocaleString()} character limit`
+                  : IS_PUBLIC_DEMO
+                    ? "Remove names and private details first. Your text goes to Cloudflare and Anthropic for this analysis. We do not save it."
+                    : "Your text goes to Cloudflare and Anthropic, and is saved in your database."}
             </span>
-            <span className="tabular-nums text-stone-400">
+            <span className="shrink-0 pl-4 tabular-nums text-stone-500">
               {length.toLocaleString()} chars
             </span>
           </div>

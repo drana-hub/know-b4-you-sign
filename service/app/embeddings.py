@@ -1,110 +1,100 @@
-"""Turn text into vectors using Amazon Bedrock.
+"""Turn text into vectors using Cloudflare Workers AI.
 
 A vector ("embedding") is just a list of numbers that captures the MEANING of a
 piece of text. Two texts about the same idea get vectors that point in similar
-directions, which is how we'll later find "the knowledge most relevant to this
-clause".
+directions, which is how we find "the knowledge most relevant to this clause".
 
-We compare TWO Bedrock embedding models:
-    "titan"  -> Amazon Titan Text Embeddings v2
-    "cohere" -> Cohere Embed English v3
-Both return 1024-number vectors.
+We compare TWO embedding models, both hosted by Cloudflare:
+    "bge-m3" -> BAAI bge-m3 (reads very long text in one go)
+    "qwen3"  -> Qwen3 Embedding 0.6B
+Both return 1024-number vectors, so they fit the same database column.
 
-HOW BEDROCK CALLS WORK (the boto3 pattern):
-    1. Build a request `body` as a Python dict, then turn it into a JSON string.
-    2. Call client.invoke_model(modelId=..., body=<json string>).
-    3. The response's "body" is a stream — `.read()` it, then json.loads it back
-       into a dict.
-Each model has its OWN request/response shape, so we have one function per model.
+HOW THE CALL WORKS: one HTTPS POST per batch of texts.
+    POST https://api.cloudflare.com/client/v4/accounts/<ACCOUNT>/ai/run/<MODEL>
+    Authorization: Bearer <API TOKEN>
+Cloudflare answers {"success": true, "result": {"data": [[...], [...]]}}.
 
-CREDENTIALS: boto3 finds your AWS keys automatically (from `aws configure` /
-~/.aws or AWS_* env vars). We only tell it the region.
+The function is `async`: while we wait for Cloudflare, the server can work on
+other requests. See docs/adr/0018 for why we moved here from Amazon Bedrock.
 """
 
-import json
-
-import boto3
+import httpx
 
 from .config import settings
 
-# Short labels we use everywhere (and store in the DB) for the two models.
-TITAN = "titan"
-COHERE = "cohere"
-EMBEDDING_MODELS = [TITAN, COHERE]
+BGE_M3 = "bge-m3"
+QWEN3 = "qwen3"
+EMBEDDING_MODELS = [BGE_M3, QWEN3]
 
-# Cohere lets us embed up to 96 texts in one call; we send in batches of this size.
-COHERE_MAX_BATCH = 96
+MODEL_IDS = {
+    BGE_M3: "@cf/baai/bge-m3",
+    QWEN3: "@cf/qwen/qwen3-embedding-0.6b",
+}
 
-
-# We create the Bedrock client ONCE and reuse it. `_bedrock` starts as None and
-# is built on first use (a common "lazy initialization" pattern). The leading
-# underscore is a Python convention meaning "internal — don't use from outside".
-_bedrock = None
+# How many texts go into one request (Qwen3 accepts at most 32).
+MAX_BATCH = 32
 
 
-def _client():
-    global _bedrock  # `global` lets us reassign the module-level variable above
-    if _bedrock is None:
-        # "bedrock-runtime" is the service that actually runs models (as opposed
-        # to "bedrock", which manages them).
-        _bedrock = boto3.client("bedrock-runtime", region_name=settings.aws_region)
-    return _bedrock
+class EmbeddingError(Exception):
+    """Raised when Cloudflare cannot give us usable vectors."""
 
 
-def _embed_titan(texts: list[str]) -> list[list[float]]:
-    """Embed each text with Titan. Titan handles ONE text per call, so we loop."""
-    vectors = []
-    for text in texts:
-        body = {"inputText": text, "dimensions": settings.embedding_dim, "normalize": True}
-        response = _client().invoke_model(
-            modelId=settings.titan_embed_model_id,
-            contentType="application/json",
-            accept="application/json",
-            body=json.dumps(body),
-        )
-        result = json.loads(response["body"].read())
-        vectors.append(result["embedding"])  # Titan returns {"embedding": [...]}
-    return vectors
+def build_body(texts: list[str], model: str, purpose: str) -> dict:
+    """Qwen3 embeds a live QUERY and a stored DOCUMENT slightly differently, so it
+    has a field for each. bge-m3 treats both the same and takes `text`."""
+    if model == QWEN3:
+        return {"queries": texts} if purpose == "query" else {"documents": texts}
+    return {"text": texts}
 
 
-def _embed_cohere(texts: list[str], purpose: str) -> list[list[float]]:
-    """Embed a batch of texts with Cohere.
-
-    Cohere wants to know whether the text is a stored DOCUMENT or a live QUERY
-    (it embeds them slightly differently for better search results).
-    """
-    # Map our simple "document"/"query" into Cohere's expected value.
-    input_type = "search_query" if purpose == "query" else "search_document"
-
-    vectors = []
-    # Send the texts in batches of at most COHERE_MAX_BATCH. `range(0, n, step)`
-    # gives 0, step, 2*step, ... so we walk through the list a batch at a time.
-    for start in range(0, len(texts), COHERE_MAX_BATCH):
-        batch = texts[start : start + COHERE_MAX_BATCH]
-        body = {"texts": batch, "input_type": input_type, "truncate": "END"}
-        response = _client().invoke_model(
-            modelId=settings.cohere_embed_model_id,
-            contentType="application/json",
-            accept="application/json",
-            body=json.dumps(body),
-        )
-        result = json.loads(response["body"].read())
-        # Cohere returns {"embeddings": [[...], [...], ...]} — one vector per text.
-        vectors.extend(result["embeddings"])  # .extend adds all items from the batch
-    return vectors
-
-
-def embed_texts(texts: list[str], model: str, purpose: str = "document") -> list[list[float]]:
+async def embed_texts(
+    texts: list[str],
+    model: str,
+    purpose: str = "document",
+    client: httpx.AsyncClient | None = None,
+) -> list[list[float]]:
     """Embed a list of texts with the chosen model. Returns one vector per text.
 
-    `purpose` is "document" when embedding things we STORE, and "query" when
-    embedding the text we're SEARCHING WITH. (Only Cohere uses this distinction.)
+    `purpose` is "document" for things we STORE and "query" for the text we are
+    SEARCHING WITH. Tests pass their own `client` so they never touch the network.
     """
     if len(texts) == 0:
         return []
-    if model == TITAN:
-        return _embed_titan(texts)
-    elif model == COHERE:
-        return _embed_cohere(texts, purpose)
-    else:
+    if model not in MODEL_IDS:
         raise ValueError(f"Unknown embedding model: {model}")
+    if not settings.cloudflare_account_id or not settings.cloudflare_api_token:
+        raise EmbeddingError(
+            "Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in service/.env"
+        )
+
+    url = (
+        "https://api.cloudflare.com/client/v4/accounts/"
+        f"{settings.cloudflare_account_id}/ai/run/{MODEL_IDS[model]}"
+    )
+    headers = {"Authorization": f"Bearer {settings.cloudflare_api_token}"}
+
+    own_client = client is None
+    client = client or httpx.AsyncClient(timeout=30)
+    vectors: list[list[float]] = []
+    try:
+        for start in range(0, len(texts), MAX_BATCH):
+            batch = texts[start : start + MAX_BATCH]
+            response = await client.post(
+                url, headers=headers, json=build_body(batch, model, purpose)
+            )
+            # Report only the status and Cloudflare's message, never the token.
+            if response.status_code != 200:
+                raise EmbeddingError(
+                    f"Cloudflare returned {response.status_code}: {response.text[:300]}"
+                )
+            data = (response.json().get("result") or {}).get("data") or []
+            # Never store or search with vectors of the wrong count or size.
+            if len(data) != len(batch) or any(
+                len(vector) != settings.embedding_dim for vector in data
+            ):
+                raise EmbeddingError("Cloudflare returned vectors of an unexpected shape")
+            vectors.extend(data)
+    finally:
+        if own_client:
+            await client.aclose()
+    return vectors

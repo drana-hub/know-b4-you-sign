@@ -68,65 +68,24 @@ curl http://localhost:8000/health           # -> {"status":"ok"}
 uv run pytest            # the snippet-verify + schema-alias tests (no DB/network needed)
 ```
 
-## Phase 2 (RAG) — knowledge base + embeddings via AWS Bedrock
+## Phase 2 (RAG) — knowledge base + embeddings via Cloudflare Workers AI
 
-Phase 2 adds a clause **knowledge base** stored as vectors in Postgres (pgvector),
-embedded with **Amazon Bedrock**. This part needs AWS set up once.
+The clause **knowledge base** is stored as vectors in Postgres (pgvector). The
+vectors come from **Cloudflare Workers AI**, which has a free daily allowance.
 
-### One-time AWS setup
+### One-time setup
 
-1. **Have an AWS account** and the **AWS CLI** installed
-   (`brew install awscli`, or see aws.amazon.com/cli).
-2. **Model access is now automatic** (AWS retired the old "Model access" page).
-   Serverless models enable themselves the first time you invoke them in a region,
-   so there's nothing to pre-enable — the first call from `seed_kb` does it. Two
-   things to know:
-   - **Titan v2** (Amazon) enables instantly on first use.
-   - **Cohere Embed** is an AWS **Marketplace** model: it auto-enables on first use
-     **only if your IAM identity has AWS Marketplace permissions**. An admin/root
-     user already has these; a restricted user may need a policy like
-     `AWSMarketplaceManageSubscriptions` (or just run the first invocation as an
-     admin).
-   Make sure you invoke in the region your config uses (default `us-west-2`).
-3. **Configure credentials** so boto3 can authenticate:
-   ```bash
-   aws configure
-   #   AWS Access Key ID:     <from an IAM user with Bedrock access>
-   #   AWS Secret Access Key: <...>
-   #   Default region name:   us-west-2
-   #   Default output format: json
-   ```
-   The IAM user needs permission for Bedrock (the `AmazonBedrockFullAccess`
-   policy is the simplest for now; we'll tighten this in Phase 4).
-
-   > Credentials live in `~/.aws/` (managed by `aws configure`), NOT in our
-   > `.env`. Only the *region* is in our config (`AWS_REGION`, default
-   > `us-west-2`) — override it in `.env` if you enabled the models elsewhere.
+1. Open <https://dash.cloudflare.com>, then **Workers AI → Use REST API**.
+2. Choose **Create a Workers AI API Token**, and copy the token and Account ID.
+3. Put both in `service/.env` as `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
 
 ### Build the knowledge base
 
 ```bash
-uv sync                                # install the new deps (boto3, pgvector)
+uv sync                                # install the dependencies
 uv run alembic upgrade head            # migration 0002: enable pgvector + new tables
-uv run python -m app.seed_kb           # chunk + embed the KB (calls Bedrock)
+uv run python -m app.seed_kb           # chunk + embed the KB (calls Cloudflare)
 ```
-
-`seed_kb` prints a summary like:
-
-```
-Inserted 21 knowledge entries.
-Embedding 21 chunks (strategy='per_entry', model='titan') via Bedrock ...
-  stored 21 chunks; vector length = 1024
-...
-Done. Chunks stored per combination:
-  per_entry     x titan   -> 21 chunks
-  per_entry     x cohere  -> 21 chunks
-  fixed_window  x titan   -> 38 chunks
-  fixed_window  x cohere  -> 38 chunks
-```
-
-Seeing `vector length = 1024` confirms Bedrock embeddings are flowing into your
-database.
 
 ### Run the comparison experiment (which chunking + model retrieves best)
 
@@ -135,26 +94,8 @@ uv run python -m app.compare_retrieval
 ```
 
 This runs a labelled set of test clauses through all four combinations
-(2 chunking strategies × 2 embedding models) and prints recall@k + MRR, e.g.:
-
-```
-strategy      model    recall@4   MRR
-----------------------------------------
-per_entry     titan    0.89       0.81
-per_entry     cohere   0.94       0.88
-fixed_window  titan    0.83       0.74
-fixed_window  cohere   0.89       0.79
-----------------------------------------
-
-Best combination: strategy='per_entry', model='cohere'.
-```
-
-(Your numbers will vary.) Then set the winner in `app/config.py` (or `.env`):
-
-```
-RETRIEVAL_STRATEGY=per_entry
-RETRIEVAL_MODEL=cohere
-```
+(2 chunking strategies × 2 embedding models) and prints recall@k and MRR. Set
+the winner as `retrieval_strategy` and `retrieval_model` in `app/config.py`.
 
 The live `/analyze` endpoint uses that combination to retrieve knowledge, ground
 each flag, and attach citations.
@@ -169,33 +110,15 @@ contracts with **planted** risky clauses, and scores it three ways:
 - **explanation quality** — an LLM judge (Claude Sonnet) scores each explanation
   1–5 against a rubric.
 
-Run it (needs the KB seeded + AWS/Anthropic working, since it calls the real
+Run it (needs the KB seeded + Cloudflare/Anthropic working, since it calls the real
 pipeline):
 
 ```bash
 uv run python -m evals.run_eval
 ```
 
-It prints a per-document table and an overall scorecard, then a **gate**:
-
-```
-=== OVERALL ===
-Detection precision  : 0.83   (TP=29 FP=6 FN=4)
-Detection recall     : 0.88
-Detection F1         : 0.85
-Retrieval recall     : 0.94   (33/35 planted clauses retrieved)
-Explanation quality  : 4.10 / 5   (judged 31 flags)
-
-=== GATE ===
-  PASS  detection recall
-  PASS  detection precision
-  PASS  retrieval recall
-  PASS  explanation quality
-
-ALL CHECKS PASSED ✅
-```
-
-(Your numbers will vary.) The process exits `0` if every check passes and `1` if
+It prints a per-document table, a scorecard and a pass/fail gate, and saves the
+scores in `evals/latest_result.json`. The process exits `0` if every check passes and `1` if
 any fails — that exit code is what the CI regression gate (Phase 3b) will use to
 block a change that drops quality. Tune the thresholds at the top of
 `evals/run_eval.py`. Add cases to `evals/dataset.py` to make the eval stronger.

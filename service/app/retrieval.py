@@ -32,8 +32,8 @@ async def retrieve(
     """Return up to `k` knowledge entries most relevant to `query_text`."""
 
     # 1. Embed the query. purpose="query" tells the model this is a search query
-    # (matters for Cohere). embed_texts returns a list; we want the first vector.
-    query_vector = embed_texts([query_text], model=model, purpose="query")[0]
+    # (matters for Qwen3). embed_texts returns a list; we want the first vector.
+    query_vector = (await embed_texts([query_text], model=model, purpose="query"))[0]
 
     # 2. Build the similarity query. `.cosine_distance(...)` is a pgvector helper:
     # smaller distance = more similar. We only look at chunks from the chosen

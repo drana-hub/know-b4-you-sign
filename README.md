@@ -16,17 +16,31 @@ policy, loan agreement, or terms of service — pick its type, and get back:
 It is a **comprehension aid, not legal advice**. It never tells you whether to
 sign — think smoke detector, not firefighter.
 
-> **Status: Phase 1.** The AI logic now runs in a Python **FastAPI** service, and
-> every analysis is persisted to **Postgres**. The Next.js app is the UI plus a
-> thin proxy. (Phase 0 was the single-app version; RAG, evals, and deploy are
-> still later phases — see the roadmap.)
+**[Watch a guided demo](https://www.mindful-engineer.in/projects/know-b4-you-sign)**
+that follows a contract through every step in simple words.
 
-## Architecture (Phase 1)
+## Results
+
+15 made-up contracts with 30 planted risks, run 3 times on 30 December 2026
+([raw scores](service/evals/latest_result.json)):
+
+| Check | Score | Pass mark |
+| --- | --- | --- |
+| Detection recall | 93% (84 of 90) | 90% |
+| Detection precision | 99% (1 false alarm) | 85% |
+| Retrieval recall | 93% | 90% |
+| Explanation quality, judged by Claude Sonnet | 4.6 / 5 | 4.0 |
+
+This is a small set that I wrote myself, so treat the scores as a guide. Every
+missed risk was one where the search did not return the right guide.
+
+## Architecture
 
 ```
 Browser
   └─> Next.js  (UI + thin proxy /api/*)              :3000
         └─> FastAPI service  /analyze, /analyses      :8000   ← Anthropic key lives here
+              ├─> Cloudflare Workers AI (turns text into vectors)
               ├─> Claude (Anthropic Python SDK)
               └─> Postgres  (documents → analyses → flagged_clauses)
 ```
@@ -47,9 +61,9 @@ Python service has its own README: [`service/README.md`](service/README.md).
 | **FastAPI service (Python)** | Hosts the AI logic + persistence; Next proxies to it. | Python is where the AI/ML ecosystem (and the jobs) live; FastAPI is async + auto-validating. → [ADR 0006](docs/adr/0006-why-python-fastapi-service.md), [ADR 0009](docs/adr/0009-service-topology-next-proxy.md) |
 | **Anthropic SDK + Claude Haiku 4.5** | Reads the document, returns the analysis (now in the Python service). | Cheapest capable model (~$0.016/analysis); called only on an explicit Analyze click. → [ADR 0003](docs/adr/0003-why-haiku-model.md) |
 | **Structured outputs + Pydantic (+ one retry)** | Forces the model into a known JSON shape, then validates it. | Same defense-in-depth as Phase 0; Pydantic is Python's Zod. → [ADR 0002](docs/adr/0002-structured-output-via-tool-use.md), [ADR 0004](docs/adr/0004-zod-validation-and-retry.md) |
-| **Postgres + SQLAlchemy ORM + Alembic** | Persists every analysis; powers the history list. | Relational data → relational DB; job-standard data stack; Neon free tier in dev, mirrors Phase 4's AWS RDS Postgres. → [ADR 0007](docs/adr/0007-why-postgres-and-the-schema.md), [ADR 0008](docs/adr/0008-db-access-layer.md) |
+| **Postgres + SQLAlchemy ORM + Alembic** | Persists every analysis; powers the history list. | Relational data → relational DB; job-standard data stack; Neon free tier. → [ADR 0007](docs/adr/0007-why-postgres-and-the-schema.md), [ADR 0008](docs/adr/0008-db-access-layer.md) |
 | **Guardrailed system prompt + snippet verification** | Enforces "not legal advice / no bluffing / verbatim snippets"; verifies each quote against the source. | The prompt *is* the product logic; the verbatim quote is our citation, so we check it in code. → [ADR 0005](docs/adr/0005-guardrails-in-system-prompt.md) |
-| **Vercel (Hobby)** | Hosts the Next.js frontend. | Free, native Next.js. (Service deploy is Phase 4.) |
+| **Vercel (Hobby)** | Hosts the Next.js site and the Python service. | Free when idle. → [ADR 0019](docs/adr/0019-public-demo-hosting-limits-privacy.md) |
 
 The result shape (single source of truth in [`lib/schema.ts`](lib/schema.ts)):
 
@@ -107,7 +121,6 @@ service/                  # ── Python FastAPI service (see service/README.md
   tests/                  # pytest unit tests
 docs/
   adr/                    # one Architecture Decision Record per meaningful decision
-  interview-questions.md  # what each phase lets me answer in an interview
 ```
 
 ---
@@ -156,15 +169,15 @@ cd service && uv run pytest        # service unit tests
 
 ## Deploy
 
-Phase 1 is **local-first**. The Next.js frontend still deploys to Vercel as in
-Phase 0, but it now needs a **running, reachable FastAPI service** to call — set
-`FASTAPI_URL` in Vercel to wherever that service is hosted. Standing the service
-+ Postgres up in the cloud (Docker → AWS ECS Fargate + RDS for PostgreSQL via
-Terraform) is deliberately **Phase 4**. Until then, run everything locally per
-the steps above.
+Two Vercel projects from this one repository:
 
-> When the service is deployed, its `ANTHROPIC_API_KEY` and `DATABASE_URL` live
-> in *its* environment — never in the Next app.
+| Project | Folder | Settings it needs |
+| --- | --- | --- |
+| Service (FastAPI) | `service/` | `ANTHROPIC_API_KEY`, `DATABASE_URL`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `PUBLIC_DEMO=true`, `SERVICE_TOKEN` |
+| Site (Next.js) | root | `FASTAPI_URL`, `SERVICE_TOKEN` (the same value), `NEXT_PUBLIC_DEMO=true` |
+
+With `PUBLIC_DEMO=true` the service saves no contracts, hides the history, and
+allows 3 analyses per visitor and 20 in total per day.
 
 ---
 
@@ -182,15 +195,15 @@ any tokens are spent. Hosting on Vercel Hobby is free.
 - **Phase 0** — ✅ Single Next.js app: paste → analyze → structured result.
 - **Phase 1** — ✅ AI logic in a Python **FastAPI** service; **Postgres**
   persistence (SQLAlchemy + Alembic); history view.
-- **Phase 2** — ✅ **RAG**: a curated clause knowledge base embedded with **AWS
-  Bedrock**, stored in **pgvector**, retrieved to ground each flag with
+- **Phase 2** — ✅ **RAG**: a curated clause knowledge base embedded with **Cloudflare
+  Workers AI** (originally Amazon Bedrock, see [ADR 0018](docs/adr/0018-cloudflare-workers-ai-embeddings.md)), stored in **pgvector**, retrieved to ground each flag with
   citations; plus a script comparing 2 chunking strategies × 2 embedding models.
-- **Phase 3** — 🚧 An **eval harness** — ✅ local harness done (planted risky
-  clauses; detection precision/recall/F1; retrieval recall; an LLM-judge for
-  explanation quality; a pass/fail gate). ⬜ Remaining: wire it into **GitHub
-  Actions CI** to block regressions (Phase 3b).
-- **Phase 4** — **Docker** + **AWS** (ECS Fargate + RDS for PostgreSQL) via
-  **Terraform**, structured logging, latency/cost/eval dashboards.
+- **Phase 3** — ✅ An **eval harness** (planted risky clauses; detection
+  precision/recall/F1; retrieval recall; an LLM-judge for explanation quality; a
+  pass/fail gate) **+ a GitHub Actions regression gate** that runs it on every PR
+  to `main`. (Push to GitHub + add repo secrets to activate it.)
+- **Phase 4** — Public demo: the site and the service run on **Vercel**, with
+  Postgres on **Neon**. Daily limits protect the bill and nothing is stored.
 
 ---
 

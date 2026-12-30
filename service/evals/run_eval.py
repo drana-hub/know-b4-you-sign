@@ -18,7 +18,10 @@ decide whether to block a change.
 """
 
 import asyncio
+import json
 import sys
+from datetime import date
+from pathlib import Path
 
 from app import analyzer, retrieval
 from app.analyzer import AnalyzeError
@@ -41,127 +44,150 @@ MIN_RETRIEVAL_RECALL = 0.90
 MIN_JUDGE_AVG = 4.0
 
 
-async def main() -> int:
-    async with SessionLocal() as session:
-        # Running totals across ALL documents (we "micro-average": add up the raw
-        # counts first, then compute the rates at the end — that weights each
-        # clause equally, regardless of which document it came from).
-        total_tp = 0
-        total_fp = 0
-        total_fn = 0
-        retrieval_found = 0
-        retrieval_total = 0
-        judge_scores: list[float] = []
-        per_doc = []
+# How many contracts to run at the same time. Most of the time is spent waiting for
+# the models, so this is much faster; a small number stays inside rate limits.
+CONCURRENCY = 6
 
-        # A header + a per-document progress line, so you can SEE it working.
-        # Without this the script runs silently for minutes and looks frozen.
-        # `flush=True` forces each line to appear immediately instead of being
-        # buffered until the end.
-        print(
-            f"Evaluating {len(EVAL_DOCS)} documents — this runs the real pipeline "
-            "(retrieval + Claude + the Sonnet judge),\nso allow a few seconds per "
-            "document.\n",
-            flush=True,
-        )
 
-        for i, doc in enumerate(EVAL_DOCS, start=1):
-            print(f"  [{i}/{len(EVAL_DOCS)}] {doc['id']} ...", flush=True)
-            expected = set(doc["expected"])  # the ground-truth clause types
+async def evaluate_doc(doc: dict, slots: asyncio.Semaphore) -> dict:
+    """Run the real pipeline on ONE contract and return its raw counts."""
+    expected = set(doc["expected"])  # the ground-truth clause types
+    errors = []
 
-            # --- 1. Retrieval relevance --------------------------------------
-            try:
-                retrieved = await retrieval.retrieve(
-                    session,
-                    doc["text"],
-                    strategy=settings.retrieval_strategy,
-                    model=settings.retrieval_model,
-                    k=settings.retrieval_top_k,
-                )
-            except Exception as exc:  # noqa: BLE001
-                print(f"[{doc['id']}] retrieval failed: {exc}")
-                retrieved = []
-            retrieved_keys = [r.key for r in retrieved]
-            found, total = metrics.retrieval_hits(expected, retrieved_keys)
-            retrieval_found += found
-            retrieval_total += total
-
-            # --- 2. Run the real analysis ------------------------------------
-            try:
-                result = await analyzer.analyze_document(
-                    doc["text"], doc["document_type"], retrieved
-                )
-            except AnalyzeError as exc:
-                print(f"[{doc['id']}] analysis failed: {exc}")
-                continue  # skip this doc's detection/judge, move on
-
-            # --- 3. Detection: what clause-types did we flag? ----------------
-            # We treat the KB keys cited by red/amber flags as our "predictions".
-            predicted = set()
-            for flag in result.flagged_clauses:
-                if flag.severity == "red" or flag.severity == "amber":
-                    for ref in flag.references:
-                        predicted.add(ref.key)
-            tp, fp, fn = metrics.detection_counts(expected, predicted)
-            total_tp += tp
-            total_fp += fp
-            total_fn += fn
-
-            # --- 4. Explanation quality via the LLM judge --------------------
-            try:
-                scores = await judge_document(doc["text"], result.flagged_clauses)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[{doc['id']}] judge failed: {exc}")
-                scores = []
-            for s in scores:
-                judge_scores.append(float(s["score"]))
-
-            p, r, f1 = metrics.precision_recall_f1(tp, fp, fn)
-            # Keep the raw counts too, so the per-doc table can show them — that
-            # removes the ambiguity where a benign doc's "P=0.00" could mean either
-            # "perfect (0 flags)" or "over-flagged (some false positives)".
-            per_doc.append((doc["id"], tp, fp, fn, p, r, f1, found, total))
-
-        # --- Aggregate the overall numbers -----------------------------------
-        precision, recall, f1 = metrics.precision_recall_f1(total_tp, total_fp, total_fn)
-        retrieval_recall = (
-            retrieval_found / retrieval_total if retrieval_total > 0 else 0.0
-        )
-        judge_avg = metrics.average(judge_scores)
-
-        # --- Print the scorecard ---------------------------------------------
-        print("\nPer-document detection (TP=correct FP=false-alarm FN=miss; P/R/F1):")
-        for doc_id, tp, fp, fn, p, r, f1d, found, total in per_doc:
-            print(
-                f"  {doc_id:34s} TP={tp} FP={fp} FN={fn}"
-                f"  P={p:.2f} R={r:.2f} F1={f1d:.2f}"
-                f"   retrieved {found}/{total}"
+    # Each contract gets its own database session: a session cannot be shared
+    # between tasks that run at the same time.
+    async with slots, SessionLocal() as session:
+        # --- 1. Retrieval relevance --------------------------------------
+        try:
+            retrieved = await retrieval.retrieve(
+                session,
+                doc["text"],
+                strategy=settings.retrieval_strategy,
+                model=settings.retrieval_model,
+                k=settings.retrieval_top_k,
             )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"retrieval failed: {exc}")
+            retrieved = []
+        found, total = metrics.retrieval_hits(expected, [r.key for r in retrieved])
+        row = {"id": doc["id"], "found": found, "total": total, "errors": errors, "counts": None}
 
-        print("\n=== OVERALL ===")
-        print(f"Detection precision  : {precision:.2f}   (TP={total_tp} FP={total_fp} FN={total_fn})")
-        print(f"Detection recall     : {recall:.2f}")
-        print(f"Detection F1         : {f1:.2f}")
-        print(
-            f"Retrieval recall     : {retrieval_recall:.2f}   "
-            f"({retrieval_found}/{retrieval_total} planted clauses retrieved)"
-        )
-        print(f"Explanation quality  : {judge_avg:.2f} / 5   (judged {len(judge_scores)} flags)")
+        # --- 2. Run the real analysis ------------------------------------
+        try:
+            result = await analyzer.analyze_document(doc["text"], doc["document_type"], retrieved)
+        except AnalyzeError as exc:
+            errors.append(f"analysis failed: {exc}")
+            print(f"  {doc['id']}: {'; '.join(errors)}", flush=True)
+            return row
 
-        # --- The gate: pass or fail against the thresholds -------------------
-        checks = {
-            "detection recall": recall >= MIN_DETECTION_RECALL,
-            "detection precision": precision >= MIN_DETECTION_PRECISION,
-            "retrieval recall": retrieval_recall >= MIN_RETRIEVAL_RECALL,
-            "explanation quality": judge_avg >= MIN_JUDGE_AVG,
+        # --- 3. Detection: what clause-types did we flag? ----------------
+        # We treat the KB keys cited by red/amber flags as our "predictions".
+        predicted = {
+            ref.key
+            for flag in result.flagged_clauses
+            if flag.severity in ("red", "amber")
+            for ref in flag.references
         }
-        print("\n=== GATE ===")
-        for name, ok in checks.items():
-            print(f"  {'PASS' if ok else 'FAIL'}  {name}")
+        row["counts"] = metrics.detection_counts(expected, predicted)
+        row["missed"] = sorted(expected - predicted)
+        row["false_alarms"] = sorted(predicted - expected)
 
-        all_ok = all(checks.values())
-        print(f"\n{'ALL CHECKS PASSED ✅' if all_ok else 'SOME CHECKS FAILED ❌'}")
-        return 0 if all_ok else 1
+        # --- 4. Explanation quality via the LLM judge --------------------
+        try:
+            scores = await judge_document(doc["text"], result.flagged_clauses)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"judge failed: {exc}")
+            scores = []
+        row["scores"] = [float(s["score"]) for s in scores]
+        print(f"  {doc['id']}: {'; '.join(errors) or 'done'}", flush=True)
+        return row
+
+
+async def main() -> int:
+    # The model's answers vary a little between runs, so one run can look better or
+    # worse than the app really is. `run_eval 3` repeats the whole set three times
+    # and adds up the counts. CI uses one run, which is cheaper.
+    runs = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    print(f"Evaluating {len(EVAL_DOCS)} documents x {runs}, {CONCURRENCY} at a time ...\n", flush=True)
+    slots = asyncio.Semaphore(CONCURRENCY)
+    rows = await asyncio.gather(*[evaluate_doc(doc, slots) for doc in EVAL_DOCS * runs])
+
+    # Add up the raw counts first, then compute the rates ("micro-average"), so
+    # each clause counts equally whichever document it came from.
+    scored = [r for r in rows if r["counts"] is not None]
+    total_tp = sum(r["counts"][0] for r in scored)
+    total_fp = sum(r["counts"][1] for r in scored)
+    total_fn = sum(r["counts"][2] for r in scored)
+    retrieval_found = sum(r["found"] for r in rows)
+    retrieval_total = sum(r["total"] for r in rows)
+    judge_scores = [s for r in scored for s in r["scores"]]
+
+    # --- Aggregate the overall numbers -----------------------------------
+    precision, recall, f1 = metrics.precision_recall_f1(total_tp, total_fp, total_fn)
+    retrieval_recall = (
+        retrieval_found / retrieval_total if retrieval_total > 0 else 0.0
+    )
+    judge_avg = metrics.average(judge_scores)
+
+    # --- Print the scorecard ---------------------------------------------
+    print("\nPer-document detection (TP=correct FP=false-alarm FN=miss):")
+    for r in scored:
+        tp, fp, fn = r["counts"]
+        detail = "".join(
+            f"  {label}: {', '.join(r[key])}"
+            for label, key in (("missed", "missed"), ("false alarm", "false_alarms"))
+            if r[key]
+        )
+        print(f"  {r['id']:34s} TP={tp} FP={fp} FN={fn}  retrieved {r['found']}/{r['total']}{detail}")
+
+    print("\n=== OVERALL ===")
+    print(f"Detection precision  : {precision:.2f}   (TP={total_tp} FP={total_fp} FN={total_fn})")
+    print(f"Detection recall     : {recall:.2f}")
+    print(f"Detection F1         : {f1:.2f}")
+    print(
+        f"Retrieval recall     : {retrieval_recall:.2f}   "
+        f"({retrieval_found}/{retrieval_total} planted clauses retrieved)"
+    )
+    print(f"Explanation quality  : {judge_avg:.2f} / 5   (judged {len(judge_scores)} flags)")
+
+    # --- The gate: pass or fail against the thresholds -------------------
+    checks = {
+        # A contract that failed to run must not quietly drop out of the scores.
+        "every document scored": not any(r["errors"] for r in rows),
+        "detection recall": recall >= MIN_DETECTION_RECALL,
+        "detection precision": precision >= MIN_DETECTION_PRECISION,
+        "retrieval recall": retrieval_recall >= MIN_RETRIEVAL_RECALL,
+        "explanation quality": judge_avg >= MIN_JUDGE_AVG,
+    }
+    print("\n=== GATE ===")
+    for name, ok in checks.items():
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}")
+
+    all_ok = all(checks.values())
+
+    # Keep the scores, so the README and the website quote a real run.
+    summary = {
+        "date": date.today().isoformat(),
+        "embedding_model": settings.retrieval_model,
+        "documents": len(EVAL_DOCS),
+        "runs": runs,
+        "scored_documents": len(scored),
+        "planted_clauses": retrieval_total,
+        "true_positives": total_tp,
+        "false_positives": total_fp,
+        "false_negatives": total_fn,
+        "precision": round(precision, 3),
+        "recall": round(recall, 3),
+        "f1": round(f1, 3),
+        "retrieval_found": retrieval_found,
+        "retrieval_recall": round(retrieval_recall, 3),
+        "judge_average": round(judge_avg, 2),
+        "judged_flags": len(judge_scores),
+        "passed": all_ok,
+    }
+    Path(__file__).with_name("latest_result.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"\n{'ALL CHECKS PASSED ✅' if all_ok else 'SOME CHECKS FAILED ❌'}")
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":
