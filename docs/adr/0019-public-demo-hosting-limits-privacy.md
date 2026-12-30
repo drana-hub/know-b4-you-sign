@@ -9,7 +9,8 @@ the contracts they paste.
 
 ## Decisions
 1. **Hosting: Vercel for both parts.** The Next.js site and the FastAPI service
-   are two projects from one repository. Postgres stays on Neon.
+   are two projects from one repository. Postgres stays on Neon. Both run in
+   Oregon (`pdx1`), next to the database.
 2. **Cost: daily limits.** 3 analyses per visitor and 20 in total per day, counted
    in Postgres before any model call. If the counter fails, no analysis runs.
 3. **Privacy: save nothing.** Public mode never writes a contract or a result, and
